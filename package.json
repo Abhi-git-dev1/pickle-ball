@@ -1,0 +1,14 @@
+{
+  "name": "pickleball-arena",
+  "private": true,
+  "version": "1.0.0",
+  "description": "3D Arcade Pickleball Game with Singleplayer AI and Colyseus Online Multiplayer",
+  "scripts": {
+    "dev:client": "npm --prefix client run dev",
+    "dev:server": "npm --prefix server run dev",
+    "build:client": "npm --prefix client run build",
+    "build:server": "npm --prefix server run build",
+    "build": "npm run build:server && npm run build:client",
+    "start:server": "npm --prefix server start"
+  }
+}
