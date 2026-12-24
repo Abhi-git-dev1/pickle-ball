@@ -149,24 +149,28 @@ class CrazyGamesService {
         resolve();
         return;
       }
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(guardTimer);
+        callbacks?.onResume?.();
+        resolve();
+      };
+      // Safety guard so a swallowed ad callback can never block rematch
+      const guardTimer = window.setTimeout(finish, 1800);
       try {
         adFn('midgame', {
           adStarted: () => {
+            window.clearTimeout(guardTimer);
             this.gameplayStop();
             callbacks?.onPause?.();
           },
-          adFinished: () => {
-            callbacks?.onResume?.();
-            resolve();
-          },
-          adError: () => {
-            callbacks?.onResume?.();
-            resolve();
-          },
+          adFinished: finish,
+          adError: finish,
         });
       } catch {
-        callbacks?.onResume?.();
-        resolve();
+        finish();
       }
     });
   }

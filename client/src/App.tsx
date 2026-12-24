@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AIDifficulty,
+  ConnectionStatus,
+  DEFAULT_KEY_BINDINGS,
   DEFAULT_SETTINGS,
   GameSettings,
   MatchSnapshot,
@@ -27,12 +29,20 @@ function loadSettings(): GameSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+      const parsed = JSON.parse(raw) as Partial<GameSettings>;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+        keyBindings: {
+          ...DEFAULT_KEY_BINDINGS,
+          ...(parsed.keyBindings ?? {}),
+        },
+      };
     }
   } catch {
     // Ignore storage errors
   }
-  return { ...DEFAULT_SETTINGS };
+  return { ...DEFAULT_SETTINGS, keyBindings: { ...DEFAULT_KEY_BINDINGS } };
 }
 
 export default function App() {
@@ -41,6 +51,8 @@ export default function App() {
   const mpRef = useRef<MultiplayerClient | null>(null);
   const screenRef = useRef<UIScreen>('main_menu');
   const prevScreenRef = useRef<UIScreen>('main_menu');
+  const rematchInFlightRef = useRef(false);
+  const loadingTimerRef = useRef<number | null>(null);
 
   const [screen, setScreen] = useState<UIScreen>('main_menu');
   const [settings, setSettings] = useState<GameSettings>(loadSettings);
@@ -54,14 +66,17 @@ export default function App() {
   const [roomCode, setRoomCode] = useState('');
   const [mpError, setMpError] = useState('');
   const [mpLoading, setMpLoading] = useState(false);
+  const [rematchBusy, setRematchBusy] = useState(false);
   const [pingMs, setPingMs] = useState<number | null>(null);
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [inviteCode, setInviteCode] = useState('');
 
   useEffect(() => {
     screenRef.current = screen;
+    document.body.dataset.screen = screen;
   }, [screen]);
 
-  // Persist settings and push live to engine
+  // Persist settings and push live to engine (including updated key bindings!)
   useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -106,6 +121,8 @@ export default function App() {
           }
         },
         onMatchEnd: (finalSnap, side) => {
+          rematchInFlightRef.current = false;
+          setRematchBusy(false);
           setSnap(finalSnap);
           setLocalSide(side);
           setScreen('results');
@@ -119,6 +136,9 @@ export default function App() {
 
     return () => {
       disposed = true;
+      if (loadingTimerRef.current !== null) {
+        window.clearTimeout(loadingTimerRef.current);
+      }
       void mpRef.current?.leave();
       engineRef.current?.dispose();
       engineRef.current = null;
@@ -131,13 +151,21 @@ export default function App() {
     engineRef.current?.audioEngine.playButtonClick();
   };
 
+  const clearPendingLoadingTimer = () => {
+    if (loadingTimerRef.current !== null) {
+      window.clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+  };
+
   const leaveMultiplayerIfActive = async () => {
-    if (mpRef.current?.isConnected) {
-      await mpRef.current.leave();
+    if (mpRef.current?.isConnected || connectionStatus !== 'disconnected') {
+      await mpRef.current?.leave();
     }
     setIsMultiplayer(false);
     setRoomCode('');
     setPingMs(null);
+    setConnectionStatus('disconnected');
   };
 
   const wireMultiplayerCallbacks = () => {
@@ -148,47 +176,71 @@ export default function App() {
         setLocalSide(side);
         setRoomCode(code);
       },
+      onConnectionStatus: (status) => {
+        setConnectionStatus(status);
+      },
       onMatchStart: () => {
+        rematchInFlightRef.current = false;
+        setRematchBusy(false);
         setIsMultiplayer(true);
         setMpError('');
+        clearPendingLoadingTimer();
         if (screenRef.current === 'results' || screenRef.current === 'game') {
           engineRef.current?.attachMultiplayer(mp);
           setScreen('game');
         } else {
           setScreen('loading');
           engineRef.current?.attachMultiplayer(mp);
-          window.setTimeout(() => {
+          loadingTimerRef.current = window.setTimeout(() => {
+            loadingTimerRef.current = null;
             setScreen('game');
-          }, 420);
+          }, 320);
         }
       },
-      onStateUpdate: (nextSnap) => {
-        engineRef.current?.applyServerSnapshot(nextSnap, mp.localSide);
+      onStateUpdate: (nextSnap, serverTick) => {
+        engineRef.current?.applyServerSnapshot(nextSnap, mp.localSide, serverTick);
       },
       onGameEvent: (ev) => {
         engineRef.current?.handleExternalEvent(ev);
       },
       onPing: (rtt) => setPingMs(rtt),
       onDisconnected: (reason) => {
+        rematchInFlightRef.current = false;
+        setRematchBusy(false);
         setMpError(reason);
         setIsMultiplayer(false);
+        setConnectionStatus('disconnected');
         engineRef.current?.setMenuOrbit(true);
         setScreen('multiplayer_menu');
       },
     });
   };
 
-  const startSingleplayerMatch = (diff: AIDifficulty, practice = false) => {
+  const startSingleplayerMatch = (
+    diff: AIDifficulty,
+    practice = false,
+    instant = false
+  ) => {
     clickSfx();
+    clearPendingLoadingTimer();
     void leaveMultiplayerIfActive();
     setDifficulty(diff);
     setPracticeMode(practice);
     setIsMultiplayer(false);
-    setScreen('loading');
-    window.setTimeout(() => {
+
+    if (instant) {
+      // Immediate rematch/restart — zero stale timeout or flicker!
       engineRef.current?.startSingleplayer(diff, practice);
       setScreen('game');
-    }, 360);
+      return;
+    }
+
+    setScreen('loading');
+    loadingTimerRef.current = window.setTimeout(() => {
+      loadingTimerRef.current = null;
+      engineRef.current?.startSingleplayer(diff, practice);
+      setScreen('game');
+    }, 260);
   };
 
   const startQuickMatch = async () => {
@@ -242,20 +294,30 @@ export default function App() {
   };
 
   const handleRematch = async () => {
+    if (rematchInFlightRef.current) return;
+    rematchInFlightRef.current = true;
+    setRematchBusy(true);
     clickSfx();
-    await crazyGames.requestMidgameAd({
-      onPause: () => engineRef.current?.setPaused(true),
-      onResume: () => engineRef.current?.setPaused(false),
-    });
-    if (isMultiplayer) {
-      mpRef.current?.requestRematch();
-    } else {
-      startSingleplayerMatch(difficulty, practiceMode);
+
+    try {
+      if (isMultiplayer) {
+        await crazyGames.requestMidgameAd();
+        mpRef.current?.requestRematch();
+      } else {
+        // Complete immediate reset for single-player rematch (no duplicate requests / stuck ad!)
+        startSingleplayerMatch(difficulty, practiceMode, true);
+      }
+    } finally {
+      rematchInFlightRef.current = false;
+      setRematchBusy(false);
     }
   };
 
   const returnToMainMenu = () => {
     clickSfx();
+    clearPendingLoadingTimer();
+    rematchInFlightRef.current = false;
+    setRematchBusy(false);
     void leaveMultiplayerIfActive();
     engineRef.current?.setMenuOrbit(true);
     setScreen('main_menu');
@@ -410,12 +472,15 @@ export default function App() {
             snap={snap}
             localSide={localSide}
             pingMs={pingMs}
+            connectionStatus={connectionStatus}
             isMultiplayer={isMultiplayer}
+            keyBindings={settings.keyBindings}
             onPause={() => {
               clickSfx();
               engineRef.current?.setPaused(true);
               setScreen('pause');
             }}
+            onTouchMove={(x, z, active) => engineRef.current?.setTouchMove(x, z, active)}
             onTouchShot={(type: ShotType) => engineRef.current?.triggerTouchShot(type)}
             onTouchDash={() => engineRef.current?.triggerTouchDash()}
           />
@@ -429,7 +494,7 @@ export default function App() {
               engineRef.current?.setPaused(false);
               setScreen('game');
             }}
-            onRestart={() => startSingleplayerMatch(difficulty, practiceMode)}
+            onRestart={() => startSingleplayerMatch(difficulty, practiceMode, true)}
             onSettings={openSettings}
             onMainMenu={returnToMainMenu}
           />
@@ -440,9 +505,12 @@ export default function App() {
             snap={snap}
             localSide={localSide}
             isMultiplayer={isMultiplayer}
+            rematchBusy={rematchBusy}
             onRematch={handleRematch}
             onChangeMode={() => {
               clickSfx();
+              rematchInFlightRef.current = false;
+              setRematchBusy(false);
               void leaveMultiplayerIfActive();
               engineRef.current?.setMenuOrbit(true);
               setScreen('mode_select');

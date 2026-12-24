@@ -1,5 +1,6 @@
 import { Client, Room } from 'colyseus.js';
 import {
+  ConnectionStatus,
   FaultReason,
   GameEvent,
   MatchSnapshot,
@@ -19,10 +20,11 @@ const DEFAULT_HTTP_URL = DEFAULT_SERVER_URL.replace(/^ws/, 'http');
 
 export interface MultiplayerCallbacks {
   onSideAssigned?: (side: PlayerSide, roomCode: string, roomId: string) => void;
-  onStateUpdate?: (snapshot: MatchSnapshot) => void;
+  onStateUpdate?: (snapshot: MatchSnapshot, serverTick: number) => void;
   onGameEvent?: (event: GameEvent) => void;
   onMatchStart?: () => void;
   onDisconnected?: (reason: string) => void;
+  onConnectionStatus?: (status: ConnectionStatus) => void;
   onPing?: (rttMs: number) => void;
 }
 
@@ -33,9 +35,14 @@ export class MultiplayerClient {
   private pingInterval: number | null = null;
   private lastPingSent = 0;
   private matchStartedNotified = false;
+  private manualLeave = false;
+  private reconnectAttempts = 0;
+  private maxReconnectAttempts = 3;
+  private lastReconnectToken = '';
   public localSide: PlayerSide = 0;
   public roomCode = '';
   public roomId = '';
+  public connectionStatus: ConnectionStatus = 'disconnected';
 
   constructor(callbacks: MultiplayerCallbacks = {}) {
     this.client = new Client(DEFAULT_SERVER_URL);
@@ -47,53 +54,89 @@ export class MultiplayerClient {
   }
 
   get isConnected(): boolean {
-    return this.room !== null;
+    return this.room !== null && this.connectionStatus === 'connected';
+  }
+
+  private setStatus(status: ConnectionStatus): void {
+    if (this.connectionStatus === status) return;
+    this.connectionStatus = status;
+    this.callbacks.onConnectionStatus?.(status);
   }
 
   async quickMatch(playerName: string, colorIndex: number): Promise<void> {
     await this.leave();
-    const room = await this.client.joinOrCreate('pickleball', {
-      playerName,
-      colorIndex,
-      isPrivate: false,
-    });
-    this.attachRoom(room);
+    this.manualLeave = false;
+    this.setStatus('connecting');
+    try {
+      const room = await this.client.joinOrCreate('pickleball', {
+        playerName,
+        colorIndex,
+        isPrivate: false,
+      });
+      this.attachRoom(room);
+    } catch (err) {
+      this.setStatus('disconnected');
+      throw err;
+    }
   }
 
   async createPrivateRoom(playerName: string, colorIndex: number): Promise<string> {
     await this.leave();
-    const room = await this.client.create('pickleball', {
-      playerName,
-      colorIndex,
-      isPrivate: true,
-    });
-    this.attachRoom(room);
-    return this.roomCode || (room.state as { roomCode?: string })?.roomCode || '';
+    this.manualLeave = false;
+    this.setStatus('connecting');
+    try {
+      const room = await this.client.create('pickleball', {
+        playerName,
+        colorIndex,
+        isPrivate: true,
+      });
+      this.attachRoom(room);
+      return this.roomCode || (room.state as { roomCode?: string })?.roomCode || '';
+    } catch (err) {
+      this.setStatus('disconnected');
+      throw err;
+    }
   }
 
   async joinByCode(code: string, playerName: string, colorIndex: number): Promise<void> {
     await this.leave();
+    this.manualLeave = false;
     const cleanCode = code.trim().toUpperCase();
     if (!cleanCode) throw new Error('Enter a valid room code.');
 
-    const res = await fetch(`${DEFAULT_HTTP_URL}/api/rooms/resolve/${encodeURIComponent(cleanCode)}`);
-    const data = (await res.json()) as { ok: boolean; roomId?: string; error?: string };
-    if (!res.ok || !data.ok || !data.roomId) {
-      throw new Error(data.error || 'Room code not found.');
-    }
+    this.setStatus('connecting');
+    try {
+      const res = await fetch(`${DEFAULT_HTTP_URL}/api/rooms/resolve/${encodeURIComponent(cleanCode)}`);
+      const data = (await res.json()) as { ok: boolean; roomId?: string; error?: string };
+      if (!res.ok || !data.ok || !data.roomId) {
+        throw new Error(data.error || 'Room code not found.');
+      }
 
-    const room = await this.client.joinById(data.roomId, {
-      playerName,
-      colorIndex,
-      isPrivate: true,
-    });
-    this.attachRoom(room);
+      const room = await this.client.joinById(data.roomId, {
+        playerName,
+        colorIndex,
+        isPrivate: true,
+      });
+      this.attachRoom(room);
+    } catch (err) {
+      this.setStatus('disconnected');
+      throw err;
+    }
   }
 
   sendInput(input: PlayerInput): void {
-    if (!this.room) return;
+    if (!this.room || this.connectionStatus !== 'connected') return;
     try {
-      this.room.send('input', input);
+      // Compact rounded payload reduces WebSocket frame size
+      this.room.send('input', {
+        moveX: Math.round(input.moveX * 100) / 100,
+        moveZ: Math.round(input.moveZ * 100) / 100,
+        dash: input.dash || undefined,
+        shot: input.shot || undefined,
+        aimX: input.aimX !== undefined ? Math.round(input.aimX * 100) / 100 : undefined,
+        aimZ: input.aimZ !== undefined ? Math.round(input.aimZ * 100) / 100 : undefined,
+        seq: input.seq,
+      });
     } catch {
       // Ignore send on closing socket
     }
@@ -109,6 +152,9 @@ export class MultiplayerClient {
   }
 
   async leave(): Promise<void> {
+    this.manualLeave = true;
+    this.reconnectAttempts = 0;
+    this.lastReconnectToken = '';
     if (this.pingInterval !== null) {
       clearInterval(this.pingInterval);
       this.pingInterval = null;
@@ -124,14 +170,40 @@ export class MultiplayerClient {
     }
     this.roomCode = '';
     this.roomId = '';
+    this.setStatus('disconnected');
+  }
+
+  private async attemptReconnect(): Promise<void> {
+    if (this.manualLeave || !this.lastReconnectToken) {
+      this.setStatus('disconnected');
+      this.callbacks.onDisconnected?.('Connection lost.');
+      return;
+    }
+    this.setStatus('reconnecting');
+    while (this.reconnectAttempts < this.maxReconnectAttempts && !this.manualLeave) {
+      this.reconnectAttempts += 1;
+      try {
+        await new Promise((r) => setTimeout(r, 900 * this.reconnectAttempts));
+        if (this.manualLeave) return;
+        const room = await this.client.reconnect(this.lastReconnectToken);
+        this.reconnectAttempts = 0;
+        this.attachRoom(room);
+        return;
+      } catch {
+        // Retry next backoff window
+      }
+    }
+    this.setStatus('disconnected');
+    this.callbacks.onDisconnected?.('Could not reconnect to match.');
   }
 
   private attachRoom(room: Room): void {
     this.room = room;
     this.roomId = room.roomId;
     this.matchStartedNotified = false;
+    this.lastReconnectToken = room.reconnectionToken;
+    this.setStatus('connected');
 
-    // Save reconnection token briefly for tab recovery
     try {
       sessionStorage.setItem('pb_reconnect_token', room.reconnectionToken);
     } catch {
@@ -162,11 +234,11 @@ export class MultiplayerClient {
     });
 
     room.onStateChange((raw: unknown) => {
-      const snap = this.convertStateToSnapshot(raw as Record<string, any>);
-      if (snap.callout && !this.roomCode && (raw as any)?.roomCode) {
-        this.roomCode = (raw as any).roomCode;
+      const rawObj = raw as Record<string, any>;
+      const snap = this.convertStateToSnapshot(rawObj);
+      if (snap.callout && !this.roomCode && rawObj?.roomCode) {
+        this.roomCode = rawObj.roomCode;
       }
-      // Guarantee both host and joiner enter match even if match_start arrived before attachRoom
       if (
         !this.matchStartedNotified &&
         snap.phase !== 'waiting' &&
@@ -178,32 +250,37 @@ export class MultiplayerClient {
       if (snap.phase === 'waiting') {
         this.matchStartedNotified = false;
       }
-      this.callbacks.onStateUpdate?.(snap);
+      this.callbacks.onStateUpdate?.(snap, Number(rawObj?.serverTick ?? 0));
     });
 
     room.onLeave((code: number) => {
-      if (this.room === room) {
-        this.room = null;
-        if (this.pingInterval !== null) {
-          clearInterval(this.pingInterval);
-          this.pingInterval = null;
-        }
-        if (code !== 1000) {
-          this.callbacks.onDisconnected?.('Connection lost.');
-        }
+      if (this.room !== room) return;
+      this.room = null;
+      if (this.pingInterval !== null) {
+        clearInterval(this.pingInterval);
+        this.pingInterval = null;
+      }
+      if (!this.manualLeave && code !== 1000) {
+        void this.attemptReconnect();
+      } else {
+        this.setStatus('disconnected');
       }
     });
 
-    this.pingInterval = window.setInterval(() => {
-      if (this.room) {
-        this.lastPingSent = performance.now();
-        try {
-          this.room.send('ping', Date.now());
-        } catch {
-          // Ignore
-        }
-      }
-    }, 2500);
+    // Send immediate ping for fast RTT display, then poll gently every 3s
+    this.sendPing();
+    if (this.pingInterval !== null) clearInterval(this.pingInterval);
+    this.pingInterval = window.setInterval(() => this.sendPing(), 3000);
+  }
+
+  private sendPing(): void {
+    if (!this.room || this.connectionStatus !== 'connected') return;
+    this.lastPingSent = performance.now();
+    try {
+      this.room.send('ping', Date.now());
+    } catch {
+      // Ignore
+    }
   }
 
   private convertStateToSnapshot(raw: Record<string, any>): MatchSnapshot {
@@ -227,6 +304,7 @@ export class MultiplayerClient {
       swingTimer: Number(p.swingTimer ?? 0),
       swingCooldown: Number(p.swingCooldown ?? 0),
       lastShotType: (p.lastShotType || 'normal') as ShotType,
+      lastInputSeq: Number(p.lastInputSeq ?? 0),
       score: Number(p.score ?? 0),
       colorIndex: Number(p.colorIndex ?? side),
       connected: p.connected !== false,

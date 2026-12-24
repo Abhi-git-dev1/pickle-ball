@@ -33,6 +33,8 @@ export class PickleballRoom extends Room<PickleballRoomState> {
   private latestInputs: [PlayerInput, PlayerInput] = [defaultInput(), defaultInput()];
   private pendingShots: [ShotType | null, ShotType | null] = [null, null];
   private pendingDashes: [boolean, boolean] = [false, false];
+  private lastInputSeqs: [number, number] = [0, 0];
+  private serverTick = 0;
   private snap: MatchSnapshot = createMatchSnapshot('PLAYER 1', 'PLAYER 2');
   private roomCode = '';
   private isPrivate = false;
@@ -61,6 +63,9 @@ export class PickleballRoom extends Room<PickleballRoomState> {
     this.snap.callout = 'WAITING FOR OPPONENT';
     this.syncSnapshotToState();
 
+    // Lower network patch latency to 30Hz (33ms) while keeping authoritative 60Hz physics
+    this.setPatchRate(1000 / 30);
+
     // Authoritative 60Hz fixed simulation loop
     this.setSimulationInterval((deltaMs) => {
       const dt = Math.min(0.05, deltaMs / 1000);
@@ -71,6 +76,16 @@ export class PickleballRoom extends Room<PickleballRoomState> {
     this.onMessage('input', (client, msg: Partial<PlayerInput>) => {
       const side = this.sessionToSide.get(client.sessionId);
       if (side === undefined || !msg) return;
+
+      // Drop stale out-of-order input packets while still allowing shots/dashes
+      if (typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
+        const seq = Math.floor(msg.seq);
+        if (seq > this.lastInputSeqs[side]) {
+          this.lastInputSeqs[side] = seq;
+        } else if (!msg.shot && !msg.dash) {
+          return;
+        }
+      }
 
       const moveX = Number.isFinite(msg.moveX) ? Math.max(-1, Math.min(1, msg.moveX!)) : 0;
       const moveZ = Number.isFinite(msg.moveZ) ? Math.max(-1, Math.min(1, msg.moveZ!)) : 0;
@@ -228,6 +243,8 @@ export class PickleballRoom extends Room<PickleballRoomState> {
     this.latestInputs = [defaultInput(), defaultInput()];
     this.pendingShots = [null, null];
     this.pendingDashes = [false, false];
+    this.lastInputSeqs = [0, 0];
+    this.serverTick = 0;
     this.matchStartMs = Date.now();
     this.resultSaved = false;
     this.serveIdleTimer = 0;
@@ -304,57 +321,85 @@ export class PickleballRoom extends Room<PickleballRoomState> {
 
   private syncSnapshotToState() {
     const s = this.state;
-    s.phase = this.snap.phase;
-    s.phaseTimer = Number(this.snap.phaseTimer.toFixed(2));
-    s.server = this.snap.server;
-    s.serveSide = this.snap.serveSide;
-    s.rallyCount = this.snap.rallyCount;
-    s.longestRally = this.snap.longestRally;
-    s.winner = this.snap.winner;
-    s.lastScorer = this.snap.lastScorer;
-    s.lastReason = this.snap.lastReason;
-    s.callout = this.snap.callout;
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const r3 = (n: number) => Math.round(n * 1000) / 1000;
+
+    this.serverTick = (this.serverTick + 1) & 0x7fffffff;
+
+    // Only mutate schema fields when values actually change to minimize dirty patches
+    if (s.phase !== this.snap.phase) s.phase = this.snap.phase;
+    const phaseTimerQ = this.snap.phase === 'countdown' ? Math.ceil(this.snap.phaseTimer) : r2(this.snap.phaseTimer);
+    if (s.phaseTimer !== phaseTimerQ) s.phaseTimer = phaseTimerQ;
+    if (s.server !== this.snap.server) s.server = this.snap.server;
+    if (s.serveSide !== this.snap.serveSide) s.serveSide = this.snap.serveSide;
+    if (s.rallyCount !== this.snap.rallyCount) s.rallyCount = this.snap.rallyCount;
+    if (s.longestRally !== this.snap.longestRally) s.longestRally = this.snap.longestRally;
+    if (s.winner !== this.snap.winner) s.winner = this.snap.winner;
+    if (s.lastScorer !== this.snap.lastScorer) s.lastScorer = this.snap.lastScorer;
+    if (s.lastReason !== this.snap.lastReason) s.lastReason = this.snap.lastReason;
+    if (s.callout !== this.snap.callout) s.callout = this.snap.callout;
+    s.serverTick = this.serverTick;
 
     for (let i = 0; i < 2; i++) {
       const sp = this.snap.players[i];
       const tp = s.players[i];
-      tp.id = sp.id;
-      tp.name = sp.name;
-      tp.side = sp.side;
-      tp.x = sp.x;
-      tp.z = sp.z;
-      tp.vx = sp.vx;
-      tp.vz = sp.vz;
-      tp.facingX = sp.facingX;
-      tp.facingZ = sp.facingZ;
-      tp.dashTimer = sp.dashTimer;
-      tp.dashCooldown = sp.dashCooldown;
-      tp.swingTimer = sp.swingTimer;
-      tp.swingCooldown = sp.swingCooldown;
-      tp.lastShotType = sp.lastShotType;
-      tp.score = sp.score;
-      tp.colorIndex = sp.colorIndex;
-      tp.connected = sp.connected;
-      tp.rematchReady = sp.rematchReady;
-      tp.winners = sp.stats.winners;
-      tp.smashes = sp.stats.smashes;
-      tp.aces = sp.stats.aces;
-      tp.shotsHit = sp.stats.shotsHit;
+      if (tp.id !== sp.id) tp.id = sp.id;
+      if (tp.name !== sp.name) tp.name = sp.name;
+      if (tp.side !== sp.side) tp.side = sp.side;
+      const px = r3(sp.x);
+      const pz = r3(sp.z);
+      const pvx = r2(sp.vx);
+      const pvz = r2(sp.vz);
+      const fx = r2(sp.facingX);
+      const fz = r2(sp.facingZ);
+      if (tp.x !== px) tp.x = px;
+      if (tp.z !== pz) tp.z = pz;
+      if (tp.vx !== pvx) tp.vx = pvx;
+      if (tp.vz !== pvz) tp.vz = pvz;
+      if (tp.facingX !== fx) tp.facingX = fx;
+      if (tp.facingZ !== fz) tp.facingZ = fz;
+      const dt = r2(sp.dashTimer);
+      const dc = r2(sp.dashCooldown);
+      const st = r2(sp.swingTimer);
+      const sc = r2(sp.swingCooldown);
+      if (tp.dashTimer !== dt) tp.dashTimer = dt;
+      if (tp.dashCooldown !== dc) tp.dashCooldown = dc;
+      if (tp.swingTimer !== st) tp.swingTimer = st;
+      if (tp.swingCooldown !== sc) tp.swingCooldown = sc;
+      if (tp.lastShotType !== sp.lastShotType) tp.lastShotType = sp.lastShotType;
+      if (tp.lastInputSeq !== this.lastInputSeqs[i]) tp.lastInputSeq = this.lastInputSeqs[i];
+      if (tp.score !== sp.score) tp.score = sp.score;
+      if (tp.colorIndex !== sp.colorIndex) tp.colorIndex = sp.colorIndex;
+      if (tp.connected !== sp.connected) tp.connected = sp.connected;
+      if (tp.rematchReady !== sp.rematchReady) tp.rematchReady = sp.rematchReady;
+      if (tp.winners !== sp.stats.winners) tp.winners = sp.stats.winners;
+      if (tp.smashes !== sp.stats.smashes) tp.smashes = sp.stats.smashes;
+      if (tp.aces !== sp.stats.aces) tp.aces = sp.stats.aces;
+      if (tp.shotsHit !== sp.stats.shotsHit) tp.shotsHit = sp.stats.shotsHit;
     }
 
     const sb = this.snap.ball;
     const tb = s.ball;
-    tb.x = sb.x;
-    tb.y = sb.y;
-    tb.z = sb.z;
-    tb.vx = sb.vx;
-    tb.vy = sb.vy;
-    tb.vz = sb.vz;
-    tb.spin = sb.spin;
-    tb.lastHitter = sb.lastHitter;
-    tb.lastShotType = sb.lastShotType;
-    tb.inPlay = sb.inPlay;
-    tb.targetX = sb.targetX;
-    tb.targetZ = sb.targetZ;
+    const bx = r3(sb.x);
+    const by = r3(sb.y);
+    const bz = r3(sb.z);
+    const bvx = r2(sb.vx);
+    const bvy = r2(sb.vy);
+    const bvz = r2(sb.vz);
+    if (tb.x !== bx) tb.x = bx;
+    if (tb.y !== by) tb.y = by;
+    if (tb.z !== bz) tb.z = bz;
+    if (tb.vx !== bvx) tb.vx = bvx;
+    if (tb.vy !== bvy) tb.vy = bvy;
+    if (tb.vz !== bvz) tb.vz = bvz;
+    const spin = r2(sb.spin);
+    if (tb.spin !== spin) tb.spin = spin;
+    if (tb.lastHitter !== sb.lastHitter) tb.lastHitter = sb.lastHitter;
+    if (tb.lastShotType !== sb.lastShotType) tb.lastShotType = sb.lastShotType;
+    if (tb.inPlay !== sb.inPlay) tb.inPlay = sb.inPlay;
+    const tx = r2(sb.targetX);
+    const tz = r2(sb.targetZ);
+    if (tb.targetX !== tx) tb.targetX = tx;
+    if (tb.targetZ !== tz) tb.targetZ = tz;
   }
 }

@@ -15,6 +15,7 @@ export class PlayerSchema extends Schema {
   @type('number') swingTimer: number = 0;
   @type('number') swingCooldown: number = 0;
   @type('string') lastShotType: string = 'normal';
+  @type('number') lastInputSeq: number = 0;
   @type('number') score: number = 0;
   @type('number') colorIndex: number = 0;
   @type('boolean') connected: boolean = true;
@@ -53,6 +54,7 @@ export class PickleballRoomState extends Schema {
   @type('number') lastScorer: number = -1;
   @type('string') lastReason: string = '';
   @type('string') callout: string = 'WAITING FOR OPPONENT';
+  @type('number') serverTick: number = 0;
   @type([PlayerSchema]) players = new Array<PlayerSchema>();
   @type(BallSchema) ball = new BallSchema();
 }

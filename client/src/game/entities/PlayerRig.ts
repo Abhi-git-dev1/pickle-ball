@@ -207,9 +207,14 @@ export class PlayerRig {
       this.bodyPivot.position.y = Math.sin(this.animTime * 4.5) * 0.025;
     }
 
-    // Dash forward lean
-    const leanTarget = state.dashTimer > 0 ? 0.34 : runAmp * 0.14;
+    // Dash forward lean + subtle athletic squash/stretch
+    const leanTarget = state.dashTimer > 0 ? 0.36 : runAmp * 0.14;
     this.bodyPivot.rotation.x += (leanTarget - this.bodyPivot.rotation.x) * Math.min(1, 16 * dt);
+    const scaleTargetX = state.dashTimer > 0 ? 0.92 : state.swingTimer > 0 ? 1.04 : 1.0;
+    const scaleTargetY = state.dashTimer > 0 ? 1.08 : state.swingTimer > 0 ? 0.97 : 1.0;
+    this.bodyPivot.scale.x += (scaleTargetX - this.bodyPivot.scale.x) * Math.min(1, 18 * dt);
+    this.bodyPivot.scale.y += (scaleTargetY - this.bodyPivot.scale.y) * Math.min(1, 18 * dt);
+    this.bodyPivot.scale.z = this.bodyPivot.scale.x;
 
     // Paddle swing animation
     if (state.swingTimer > 0) {

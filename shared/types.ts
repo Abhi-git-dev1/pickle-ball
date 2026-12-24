@@ -49,6 +49,34 @@ export interface PlayerInput {
   seq?: number;
 }
 
+export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+
+export interface KeyBindings {
+  moveUp: string;
+  moveDown: string;
+  moveLeft: string;
+  moveRight: string;
+  shotNormal: string;
+  shotPower: string;
+  shotLob: string;
+  shotDrop: string;
+  dash: string;
+  pause: string;
+}
+
+export const DEFAULT_KEY_BINDINGS: KeyBindings = {
+  moveUp: 'KeyW',
+  moveDown: 'KeyS',
+  moveLeft: 'KeyA',
+  moveRight: 'KeyD',
+  shotNormal: 'Space',
+  shotPower: 'KeyF',
+  shotLob: 'KeyE',
+  shotDrop: 'KeyQ',
+  dash: 'ShiftLeft',
+  pause: 'Escape',
+};
+
 export interface PlayerState {
   id: string;
   name: string;
@@ -64,6 +92,7 @@ export interface PlayerState {
   swingTimer: number;
   swingCooldown: number;
   lastShotType: ShotType;
+  lastInputSeq?: number;
   score: number;
   colorIndex: number;
   connected: boolean;
@@ -148,6 +177,7 @@ export interface GameSettings {
   showLandingMarker: boolean;
   quality: 'low' | 'medium' | 'high';
   colorIndex: number;
+  keyBindings: KeyBindings;
 }
 
 export interface RoomInfo {
@@ -168,4 +198,5 @@ export const DEFAULT_SETTINGS: GameSettings = {
   showLandingMarker: true,
   quality: 'high',
   colorIndex: 0,
+  keyBindings: { ...DEFAULT_KEY_BINDINGS },
 };
